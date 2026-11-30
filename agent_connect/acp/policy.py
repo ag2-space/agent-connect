@@ -113,10 +113,11 @@ def _hermes_legacy_edit_paths(tool_call: dict) -> Tuple[str, ...]:
     if not isinstance(args, dict):
         return ()
     tool = raw.get("tool")
-    if tool == "write_file" or (tool == "patch" and args.get("mode") == "replace"):
+    mode = args.get("mode", "replace")
+    if tool == "write_file" or (tool == "patch" and mode == "replace"):
         path = args.get("path")
         return (path,) if isinstance(path, str) and "\x00" not in path and Path(path).is_absolute() else ()
-    if tool != "patch" or args.get("mode") != "patch":
+    if tool != "patch" or mode != "patch":
         return ()
     patch = args.get("patch")
     if not isinstance(patch, str) or "\x00" in patch:
@@ -131,6 +132,15 @@ def _hermes_legacy_edit_paths(tool_call: dict) -> Tuple[str, ...]:
         if line.startswith(("*** Add File: ", "*** Update File: ")):
             path = line.split(": ", 1)[1].strip()
             if not Path(path).is_absolute():
+                return ()
+            # Hermes rewrites headers to resolved host paths before applying
+            # them. Only approve paths that still name exactly one file when
+            # serialized back into a line and parsed as a trimmed header.
+            try:
+                resolved = str(Path(path).resolve())
+            except (OSError, RuntimeError, ValueError):
+                return ()
+            if not resolved.isprintable() or resolved != resolved.strip():
                 return ()
             paths.append(path)
         elif not paths or (line and not line.startswith(("@@", " ", "+", "-"))):

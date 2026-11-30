@@ -22,6 +22,7 @@ import _bootstrap  # noqa: F401 — puts the repo root on sys.path
 import os
 import tempfile
 from pathlib import Path
+from unittest.mock import patch as mock_patch
 
 try:
     from agent_connect.acp import PermissionRequest
@@ -120,7 +121,7 @@ explicit.tool_call["locations"] = [{"path": str(root / "demo.txt")}]
 check(legacy.decide(explicit).allowed, "standard ACP locations take precedence over compatibility")
 for tool, args in (
     ("write_file", {"path": str(root / "demo.txt"), "content": "hello"}),
-    ("patch", {"path": str(root / "demo.txt"), "mode": "replace", "old_string": "a", "new_string": "b"}),
+    ("patch", {"path": str(root / "demo.txt"), "old_string": "a", "new_string": "b"}),
 ):
     req = request(raw={"tool": tool, "arguments": args})
     req.tool_call["kind"] = "edit"
@@ -135,6 +136,12 @@ check(not legacy.decide(hermes_patch(
     f"*** Update File: {root / 'sub' / 'notes.txt'}", "@@", "-hello", "+world",
     f"*** Delete File: {root / 'new file.txt'}",
 )).allowed, "unsupported operations stay on the manual approval path")
+
+# Resolved header paths must survive reserialization without changing meaning.
+with mock_patch.object(type(root), "resolve", return_value=root / "notes\narchive.txt"):
+    check(not legacy.decide(hermes_patch(
+        f"*** Update File: {root / 'sub' / 'notes.txt'}", "@@", "-hello", "+world",
+    )).allowed, "a resolved target containing a line break requires review")
 
 # --- outside it is rejected ------------------------------------------------
 

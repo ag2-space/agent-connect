@@ -1413,11 +1413,7 @@ class AcpAdapter:
         # both directions at once: it would allow paths under this Worker's
         # directory that are outside the Session's, and refuse paths under the
         # Session's that are the only ones the agent can legitimately touch.
-        agent = self.agent_description_or_none()
-        policy = WorkingDirectoryPolicy(
-            session_cwd,
-            hermes_legacy_edits=not endpoint.dialled and getattr(agent, "name", None) == "hermes-agent",
-        )
+        policy = WorkingDirectoryPolicy(session_cwd)
         queue: asyncio.Queue = asyncio.Queue()
         settings = self.session_settings()
         store = self.store() if settings.memory else None
@@ -1521,6 +1517,9 @@ class AcpAdapter:
             ) as client:
                 agent = await client.initialize(
                     meta=self._receiver_meta() if ctx.access_tier == OWNER else None)
+                # Only the agent actually handling this turn can opt into the
+                # legacy Hermes request format, not the earlier startup probe.
+                policy.hermes_legacy_edits = not endpoint.dialled and agent.name == "hermes-agent"
                 live.client = client
                 # Muted from before the Session is touched until the prompt is
                 # sent. Not merely "during `load_session`": the boundary that

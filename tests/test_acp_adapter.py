@@ -111,6 +111,30 @@ class Bench:
         return json.loads(self.report_path.read_text())
 
 
+# --- legacy permissions follow the identity for the current turn ----------
+
+bench = Bench({})
+for agent_name, expected in (("hermes-agent", "allow"), ("fake-acp-agent", "reject")):
+    bench.set_script({"agentName": agent_name, "turns": [{"actions": [
+        {"type": "permission", "toolCall": {
+            "toolCallId": "legacy-edit", "kind": "edit", "title": "write a file",
+            "rawInput": {"tool": "write_file", "arguments": {
+                "path": str(bench.repo / "notes.txt"), "content": "test",
+            }},
+        }},
+        {"type": "message", "text": "done"},
+    ], "stopReason": "end_turn"}]})
+    bench.handle(f"legacy-{agent_name}", "write a note")
+    report = bench.report()
+    assert report is not None
+    answer = report["permissions"][0]["answer"]
+    check(answer == {"outcome": {"outcome": "selected", "optionId": expected}},
+          f"legacy permission follows current ACP identity {agent_name}")
+    if agent_name == "hermes-agent":
+        # Cache Hermes from a separate startup probe, then launch a different
+        # agent in the second turn to exercise a stale preflight result.
+        assert asyncio.run(bench.adapter.preflight()) is None
+
 # --- an owner's Task is answered, and the answer is written ----------------
 
 bench = Bench(
