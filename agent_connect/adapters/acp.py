@@ -1413,7 +1413,11 @@ class AcpAdapter:
         # both directions at once: it would allow paths under this Worker's
         # directory that are outside the Session's, and refuse paths under the
         # Session's that are the only ones the agent can legitimately touch.
-        policy = WorkingDirectoryPolicy(session_cwd)
+        agent = self.agent_description_or_none()
+        policy = WorkingDirectoryPolicy(
+            session_cwd,
+            hermes_legacy_edits=not endpoint.dialled and getattr(agent, "name", None) == "hermes-agent",
+        )
         queue: asyncio.Queue = asyncio.Queue()
         settings = self.session_settings()
         store = self.store() if settings.memory else None
