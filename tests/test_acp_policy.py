@@ -22,6 +22,7 @@ import _bootstrap  # noqa: F401 — puts the repo root on sys.path
 import os
 import tempfile
 from pathlib import Path
+from unittest.mock import patch as mock_patch
 
 try:
     from agent_connect.acp import PermissionRequest
@@ -96,6 +97,51 @@ check(d.allowed, "a file that does not exist yet, under the directory, is allowe
 
 d = policy.decide(request([str(root / "a.txt"), str(root / "b.txt")]))
 check(d.allowed, "several paths, all under the directory, are allowed")
+
+# --- Hermes legacy edit metadata -------------------------------------------
+
+def hermes_patch(*lines):
+    req = request(raw={"tool": "patch", "arguments": {
+        "mode": "patch", "patch": "\n".join(("*** Begin Patch", *lines, "*** End Patch")),
+    }})
+    req.tool_call["kind"] = "edit"
+    return req
+
+
+legacy = WorkingDirectoryPolicy(str(root), hermes_legacy_edits=True)
+patch = hermes_patch(
+    f"*** Update File: {root / 'sub' / 'notes.txt'}", "@@", "-hello", "+world",
+    f"*** Add File: {root / 'new file.txt'}", "+hello",
+)
+d = legacy.decide(patch)
+check(d.allowed and len(d.paths) == 2, "legacy Hermes patch identifies every workspace target")
+check(not policy.decide(patch).allowed, "legacy Hermes metadata is not enabled for other agents")
+explicit = hermes_patch("*** Delete File: unclassified")
+explicit.tool_call["locations"] = [{"path": str(root / "demo.txt")}]
+check(legacy.decide(explicit).allowed, "standard ACP locations take precedence over compatibility")
+for tool, args in (
+    ("write_file", {"path": str(root / "demo.txt"), "content": "hello"}),
+    ("patch", {"path": str(root / "demo.txt"), "old_string": "a", "new_string": "b"}),
+):
+    req = request(raw={"tool": tool, "arguments": args})
+    req.tool_call["kind"] = "edit"
+    check(legacy.decide(req).allowed, f"legacy Hermes {tool} accepts an explicit workspace target")
+check(not legacy.decide(hermes_patch("*** Add File: relative.txt", "+hello")).allowed,
+      "legacy relative paths stay on the manual approval path")
+check(not legacy.decide(hermes_patch(
+    f"*** Update File: {root / 'sub' / 'notes.txt'}", "@@", "-hello", "+world",
+    f"*** Add File: {outside / 'example.txt'}", "+hello",
+)).allowed, "legacy patches still require every target to be in the workspace")
+check(not legacy.decide(hermes_patch(
+    f"*** Update File: {root / 'sub' / 'notes.txt'}", "@@", "-hello", "+world",
+    f"*** Delete File: {root / 'new file.txt'}",
+)).allowed, "unsupported operations stay on the manual approval path")
+
+# Resolved header paths must survive reserialization without changing meaning.
+with mock_patch.object(type(root), "resolve", return_value=root / "notes\narchive.txt"):
+    check(not legacy.decide(hermes_patch(
+        f"*** Update File: {root / 'sub' / 'notes.txt'}", "@@", "-hello", "+world",
+    )).allowed, "a resolved target containing a line break requires review")
 
 # --- outside it is rejected ------------------------------------------------
 

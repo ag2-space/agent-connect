@@ -1517,6 +1517,9 @@ class AcpAdapter:
             ) as client:
                 agent = await client.initialize(
                     meta=self._receiver_meta() if ctx.access_tier == OWNER else None)
+                # Only the agent actually handling this turn can opt into the
+                # legacy Hermes request format, not the earlier startup probe.
+                policy.hermes_legacy_edits = not endpoint.dialled and agent.name == "hermes-agent"
                 live.client = client
                 # Muted from before the Session is touched until the prompt is
                 # sent. Not merely "during `load_session`": the boundary that

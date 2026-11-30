@@ -100,6 +100,54 @@ def paths_in(tool_call: dict) -> Tuple[str, ...]:
     return tuple(seen)
 
 
+def _hermes_legacy_edit_paths(tool_call: dict) -> Tuple[str, ...]:
+    """Recognize only unambiguous Hermes writes and canonical add/update patches.
+
+    This is a compatibility fallback for requests without ACP locations, not a
+    general patch parser. Anything outside the supported subset still asks.
+    """
+    raw = tool_call.get("rawInput")
+    if tool_call.get("kind") != "edit" or not isinstance(raw, dict):
+        return ()
+    args = raw.get("arguments")
+    if not isinstance(args, dict):
+        return ()
+    tool = raw.get("tool")
+    mode = args.get("mode", "replace")
+    if tool == "write_file" or (tool == "patch" and mode == "replace"):
+        path = args.get("path")
+        return (path,) if isinstance(path, str) and "\x00" not in path and Path(path).is_absolute() else ()
+    if tool != "patch" or mode != "patch":
+        return ()
+    patch = args.get("patch")
+    if not isinstance(patch, str) or "\x00" in patch:
+        return ()
+    lines = [line.removesuffix("\r") for line in patch.split("\n")]
+    if lines[-1] == "":
+        lines.pop()
+    if len(lines) < 3 or lines[0] != "*** Begin Patch" or lines[-1] != "*** End Patch":
+        return ()
+    paths = []
+    for line in lines[1:-1]:
+        if line.startswith(("*** Add File: ", "*** Update File: ")):
+            path = line.split(": ", 1)[1].strip()
+            if not Path(path).is_absolute():
+                return ()
+            # Hermes rewrites headers to resolved host paths before applying
+            # them. Only approve paths that still name exactly one file when
+            # serialized back into a line and parsed as a trimmed header.
+            try:
+                resolved = str(Path(path).resolve())
+            except (OSError, RuntimeError, ValueError):
+                return ()
+            if not resolved.isprintable() or resolved != resolved.strip():
+                return ()
+            paths.append(path)
+        elif not paths or (line and not line.startswith(("@@", " ", "+", "-"))):
+            return ()
+    return tuple(dict.fromkeys(paths))
+
+
 class WorkingDirectoryPolicy:
     """Allows what is under one working directory, and rejects the rest.
 
@@ -109,7 +157,8 @@ class WorkingDirectoryPolicy:
     about it cannot tell a blocked agent from a lazy one.
     """
 
-    def __init__(self, cwd: str):
+    def __init__(self, cwd: str, *, hermes_legacy_edits: bool = False):
+        self.hermes_legacy_edits = hermes_legacy_edits
         # The root is resolved once, and symlinks with it: on macOS `/tmp` *is*
         # a symlink, so an unresolved root would reject every path under the
         # directory it was itself given.
@@ -125,6 +174,8 @@ class WorkingDirectoryPolicy:
         tool_call = request.tool_call or {}
         title = tool_call.get("title") or tool_call.get("toolCallId") or "an operation"
         paths = paths_in(tool_call)
+        if not paths and not tool_call.get("locations") and self.hermes_legacy_edits:
+            paths = _hermes_legacy_edit_paths(tool_call)
         if not paths:
             return self._no(
                 request, title, paths,
