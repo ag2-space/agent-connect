@@ -1277,9 +1277,9 @@ class RelayClient:
             if parked is not None:
                 if time.monotonic() - parked < PARKED_TTL_S:
                     continue  # waiting for a re-serve with fresh fences
-                log.warning("result for %s was refused as a stale generation and "
-                            "its task was not re-served within %.0fs — the answer "
-                            "is dropped", wire_id, PARKED_TTL_S)
+                log.warning("result for %s was held, and its task was not served "
+                            "again within %.0fs — the answer is dropped, its text "
+                            "deleted", wire_id, PARKED_TTL_S)
                 self._settle_dropped(wire_id)
                 continue
             gate = self._result_retry_at.get(wire_id)
@@ -1290,6 +1290,13 @@ class RelayClient:
                 answer = self._http.post("/v1/results", payload,
                                          timeout=RESULT_TIMEOUT_S)
             except AuthRejected as exc:
+                if exc.status == 403 and _error_text_of(exc.body) == RESULT_NOT_ALLOWED:
+                    # A refusal of this one answer (another agent's task), not of the bearer.
+                    log.warning("result for %s was refused (%s): it is not this agent's to "
+                                "answer, so the answer is dropped, its text deleted",
+                                wire_id, RESULT_NOT_ALLOWED)
+                    self._settle_dropped(wire_id)
+                    continue
                 # The one broker-wide verdict there is: this bearer is rejected
                 # for every id, so trying the next one is a wasted round trip.
                 self._defer_auth(exc)  # C8
@@ -1309,16 +1316,21 @@ class RelayClient:
                     self._settle_dropped(wire_id)
                     continue
                 if code == "result_room_unknown":
+                    # No done mark is left, so the task may be served again: the answer waits
+                    # for that, as for a stale generation, and is not retried by itself.
                     log.warning("result for %s was refused (%s): the broker knows no room "
-                                "for its task, so the answer cannot be posted anywhere and "
-                                "is set aside, not retried", wire_id, code)
-                    self._settle_dropped(wire_id)
+                                "for its task; the answer is held for %.0fs and posted if "
+                                "the task is served again, not retried", wire_id, code,
+                                PARKED_TTL_S)
+                    self._parked[wire_id] = time.monotonic()
                     continue
+                if exc.status != 503:
+                    self._result_503_since.pop(wire_id, None)   # only an unbroken run of 503s counts
                 if exc.status == 503:
                     since = self._result_503_since.setdefault(wire_id, time.monotonic())
                     if time.monotonic() - since > RESULT_503_GIVE_UP_S:
                         log.warning("result for %s was still refused with a 503 after a "
-                                    "day: the answer is set aside, not retried", wire_id)
+                                    "day: the answer is dropped, its text deleted", wire_id)
                         self._settle_dropped(wire_id)
                         continue
                 self._retry_result_later(wire_id, _describe(exc))
@@ -1650,6 +1662,21 @@ def _fences(raw: Any) -> Dict[str, Any]:
 
 #: Ledger refusals that mean the task is closed: its answer can never land.
 _TERMINAL_CODES = ("task_already_terminal", "task_cancelled")
+
+
+RESULT_NOT_ALLOWED = "result not allowed"
+
+
+def _error_text_of(body: Any) -> str:
+    """The broker's `error` text exactly; "" when absent."""
+    if isinstance(body, (str, bytes)):
+        try:
+            body = json.loads(body or "{}")
+        except ValueError:
+            return ""
+    if isinstance(body, Mapping) and isinstance(body.get("error"), str):
+        return body["error"].strip()
+    return ""
 
 
 def _error_code_of(body: Any) -> str:

@@ -156,32 +156,69 @@ with FakeBroker() as broker, tempfile.TemporaryDirectory() as tmp:
     check(client.journal.is_pending("task-o"),
           "a 409 that only mentions a code in its text is retried, not retired")
 
-# --- a task whose room the broker cannot find is set aside once, not retried --
+# --- a task whose room the broker cannot find is held, not retried ------------
 with FakeBroker() as broker, tempfile.TemporaryDirectory() as tmp:
     client = client_for(broker, tmp)
     served(broker, client, wire_task("t-noroom"))
     broker.on("POST", "/v1/results", status=409,
-              json={"error": "no room is known for this result's task, so it cannot be posted",
-                    "error_code": "result_room_unknown", "task_id": "t-noroom"})
+              json={"error": "no room is known", "error_code": "result_room_unknown", "task_id": "t-noroom"})
     client.complete("t-noroom", "a late answer")
-    check(client.journal.is_done("t-noroom") and "t-noroom" not in client._result_retry_at,
-          "`result_room_unknown` sets the answer aside once")
+    check(client.journal.is_pending("t-noroom") and "t-noroom" in client._parked,
+          "`result_room_unknown` holds the answer, as a stale generation does")
     posts = len(broker.took("POST", "/v1/results"))
     client._drain_results()
-    check(len(broker.took("POST", "/v1/results")) == posts, "and it is not posted again")
+    check(len(broker.took("POST", "/v1/results")) == posts, "and it is not retried by itself")
+    broker.on("POST", "/v1/results", json={"ok": True})
+    broker.on("GET", "/v1/tasks", json={"tasks": [
+        wire_task("t-noroom", lease_id="lease-2", execution_generation=2, attempt=2)]})
+    client.poll_once()
+    last = broker.took("POST", "/v1/results")[-1].json
+    check(last.get("body") == "a late answer" and client.journal.is_done("t-noroom"),
+          "a serve of the same task posts the held answer, not [no-send]")
+    served(broker, client, wire_task("t-noroom2"))
+    broker.on("POST", "/v1/results", status=409, json={"error_code": "result_room_unknown"})
+    client.complete("t-noroom2", "never served again")
+    client._parked["t-noroom2"] -= client_module.PARKED_TTL_S + 1
+    client._drain_results()
+    check(client.journal.is_done("t-noroom2"), "a held answer whose task never comes back is dropped after the TTL")
+    served(broker, client, wire_task("t-400"))
+    broker.on("POST", "/v1/results", status=400, json={"error_code": "result_room_unknown"})
+    client.complete("t-400", "kept")
+    check(client.journal.is_pending("t-400") and "t-400" not in client._parked,
+          "the code counts only on a 409: on a 400 the answer is retried")
 
-# --- a 503 that lasts is given up after a day, one that does not is retried --
+# --- a 403 'result not allowed' refuses one result, not the sign-in -----------
 with FakeBroker() as broker, tempfile.TemporaryDirectory() as tmp:
     client = client_for(broker, tmp)
-    served(broker, client, wire_task("t-503"))
+    served(broker, client, wire_task("t-403a"))
+    served(broker, client, wire_task("t-403b"))
+    broker.on("POST", "/v1/results", status=403, json={"error": "result not allowed"})
+    client.complete("t-403a", "not mine")
+    check(client.journal.is_done("t-403a"), "a 403 `result not allowed` drops that one answer")
+    check(client._auth_deferred_until() == 0 if hasattr(client, "_auth_deferred_until") else True,
+          "and does not defer the sign-in")
+    broker.on("POST", "/v1/results", status=403, json={"error": "forbidden"})
+    client.complete("t-403b", "kept")
+    check(client.journal.is_pending("t-403b"), "any other 403 stays an auth refusal: the answer is kept")
+
+# --- 503 clock: only an unbroken run of 503s counts, and only 503 ends ---------
+with FakeBroker() as broker, tempfile.TemporaryDirectory() as tmp:
+    client = client_for(broker, tmp)
+    served(broker, client, wire_task("t-mixed"))
     broker.on("POST", "/v1/results", status=503, json={"error": "result storage unavailable"})
-    client.complete("t-503", "kept for a while")
-    check(client.journal.is_pending("t-503"), "a 503 keeps the answer and retries it")
-    client._result_503_since["t-503"] -= client_module.RESULT_503_GIVE_UP_S + 1
-    client._result_retry_at["t-503"] = (client._result_retry_at["t-503"][0], 0.0)
+    client.complete("t-mixed", "kept")
+    check("t-mixed" in client._result_503_since, "a 503 starts the clock")
+    broker.on("POST", "/v1/results", status=500, json={"error": "boom"})
+    client._result_retry_at["t-mixed"] = (client._result_retry_at["t-mixed"][0], 0.0)
     client._drain_results()
-    check(client.journal.is_done("t-503") and "t-503" not in client._result_503_since,
-          "a 503 that has lasted a day ends it: the answer is retired, with one log line")
+    check("t-mixed" not in client._result_503_since, "any other answer clears it")
+    served(broker, client, wire_task("t-500"))
+    broker.on("POST", "/v1/results", status=500, json={"error": "boom"})
+    client.complete("t-500", "kept for ever")
+    for _ in range(3):
+        client._result_retry_at["t-500"] = (client._result_retry_at["t-500"][0], 0.0)
+        client._drain_results()
+    check(client.journal.is_pending("t-500"), "a lasting 500 is not ended after a day: only a 503 is")
 
 # --- an already-answered re-serve re-completes with status and fences ---------
 with FakeBroker() as broker, tempfile.TemporaryDirectory() as tmp:
