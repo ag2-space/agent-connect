@@ -220,6 +220,19 @@ with FakeBroker() as broker, tempfile.TemporaryDirectory() as tmp:
         client._drain_results()
     check(client.journal.is_pending("t-500"), "a lasting 500 is not ended after a day: only a 503 is")
 
+# --- a 503 that lasts a day ends the retry ----------------------------------
+with FakeBroker() as broker, tempfile.TemporaryDirectory() as tmp:
+    client = client_for(broker, tmp)
+    served(broker, client, wire_task("t-503"))
+    broker.on("POST", "/v1/results", status=503, json={"error": "result storage unavailable"})
+    client.complete("t-503", "kept for a while")
+    check(client.journal.is_pending("t-503"), "a 503 keeps the answer and retries it")
+    client._result_503_since["t-503"] -= client_module.RESULT_503_GIVE_UP_S + 1
+    client._result_retry_at["t-503"] = (client._result_retry_at["t-503"][0], 0.0)
+    client._drain_results()
+    check(client.journal.is_done("t-503") and "t-503" not in client._result_503_since,
+          "an unbroken run of 503s for a day ends it: the answer is dropped, with one log line")
+
 # --- an already-answered re-serve re-completes with status and fences ---------
 with FakeBroker() as broker, tempfile.TemporaryDirectory() as tmp:
     client = client_for(broker, tmp)
