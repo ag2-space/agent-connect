@@ -156,6 +156,33 @@ with FakeBroker() as broker, tempfile.TemporaryDirectory() as tmp:
     check(client.journal.is_pending("task-o"),
           "a 409 that only mentions a code in its text is retried, not retired")
 
+# --- a task whose room the broker cannot find is set aside once, not retried --
+with FakeBroker() as broker, tempfile.TemporaryDirectory() as tmp:
+    client = client_for(broker, tmp)
+    served(broker, client, wire_task("t-noroom"))
+    broker.on("POST", "/v1/results", status=409,
+              json={"error": "no room is known for this result's task, so it cannot be posted",
+                    "error_code": "result_room_unknown", "task_id": "t-noroom"})
+    client.complete("t-noroom", "a late answer")
+    check(client.journal.is_done("t-noroom") and "t-noroom" not in client._result_retry_at,
+          "`result_room_unknown` sets the answer aside once")
+    posts = len(broker.took("POST", "/v1/results"))
+    client._drain_results()
+    check(len(broker.took("POST", "/v1/results")) == posts, "and it is not posted again")
+
+# --- a 503 that lasts is given up after a day, one that does not is retried --
+with FakeBroker() as broker, tempfile.TemporaryDirectory() as tmp:
+    client = client_for(broker, tmp)
+    served(broker, client, wire_task("t-503"))
+    broker.on("POST", "/v1/results", status=503, json={"error": "result storage unavailable"})
+    client.complete("t-503", "kept for a while")
+    check(client.journal.is_pending("t-503"), "a 503 keeps the answer and retries it")
+    client._result_503_since["t-503"] -= client_module.RESULT_503_GIVE_UP_S + 1
+    client._result_retry_at["t-503"] = (client._result_retry_at["t-503"][0], 0.0)
+    client._drain_results()
+    check(client.journal.is_done("t-503") and "t-503" not in client._result_503_since,
+          "a 503 that has lasted a day ends it: the answer is retired, with one log line")
+
 # --- an already-answered re-serve re-completes with status and fences ---------
 with FakeBroker() as broker, tempfile.TemporaryDirectory() as tmp:
     client = client_for(broker, tmp)

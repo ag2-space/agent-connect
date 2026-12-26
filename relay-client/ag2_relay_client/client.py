@@ -116,6 +116,8 @@ RESULT_TIMEOUT_S = 20.0
 #: How long an answer refused as a stale generation waits for its task to be
 #: re-served to this client before it is given up, said out loud.
 PARKED_TTL_S = 1800.0
+#: A 503 on an answer that lasts this long ends the retry: the answer is retired.
+RESULT_503_GIVE_UP_S = 86400.0
 
 #: E1's interval. "At most every 60 s" — the gate is checked once per poll, so
 #: the real spacing is the first poll boundary at or past 60 s.
@@ -262,7 +264,7 @@ class RelayClient:
         "capabilities", "tasks", "media", "_room_ops", "_questions", "outbound",
         "_reconciler", "_live", "_presence",
         "_ack_disabled_until", "_ack_owed", "_intake_deadline",
-        "_result_retry_at", "_parked", "_heartbeat_disabled", "_last_heartbeat",
+        "_result_retry_at", "_result_503_since", "_parked", "_heartbeat_disabled", "_last_heartbeat",
         "_deferred_auth", "_drain_lock", "_stop", "_thread", "_poll_abort",
     )
 
@@ -409,6 +411,7 @@ class RelayClient:
         #: it is tried again, which is what lets the drain move on to the answer
         #: behind it instead of stalling the whole queue on one id.
         self._result_retry_at: Dict[str, Tuple[Backoff, float]] = {}
+        self._result_503_since: Dict[str, float] = {}
         #: Answers refused as `stale_execution_generation`, by when they were
         #: parked: held, not retried, until a re-serve brings fresh fences.
         self._parked: Dict[str, float] = {}
@@ -1305,6 +1308,19 @@ class RelayClient:
                                 "closed, so the answer is dropped", wire_id, code)
                     self._settle_dropped(wire_id)
                     continue
+                if code == "result_room_unknown":
+                    log.warning("result for %s was refused (%s): the broker knows no room "
+                                "for its task, so the answer cannot be posted anywhere and "
+                                "is set aside, not retried", wire_id, code)
+                    self._settle_dropped(wire_id)
+                    continue
+                if exc.status == 503:
+                    since = self._result_503_since.setdefault(wire_id, time.monotonic())
+                    if time.monotonic() - since > RESULT_503_GIVE_UP_S:
+                        log.warning("result for %s was still refused with a 503 after a "
+                                    "day: the answer is set aside, not retried", wire_id)
+                        self._settle_dropped(wire_id)
+                        continue
                 self._retry_result_later(wire_id, _describe(exc))
                 continue
             except Exception as exc:  # noqa: BLE001 — F5: keep and retry
@@ -1317,6 +1333,7 @@ class RelayClient:
             self.journal.retire(wire_id)
             self._live.discard(wire_id)
             self._result_retry_at.pop(wire_id, None)
+            self._result_503_since.pop(wire_id, None)
             # F6: only a POST that succeeded may retire what this id uploaded.
             # Forgetting any earlier is the bug — the retry would re-derive the
             # same body, miss the ledger, and put the same chart in the room
@@ -1331,6 +1348,7 @@ class RelayClient:
         self.journal.retire(wire_id)
         self._live.discard(wire_id)
         self._result_retry_at.pop(wire_id, None)
+        self._result_503_since.pop(wire_id, None)
         self._parked.pop(wire_id, None)
         self.outbound.forget(wire_id)
 
@@ -1346,6 +1364,7 @@ class RelayClient:
     def _forget_stale_result_gates(self, owed_ids: set) -> None:
         for wire_id in [k for k in self._result_retry_at if k not in owed_ids]:
             self._result_retry_at.pop(wire_id, None)
+            self._result_503_since.pop(wire_id, None)
         for wire_id in [k for k in self._parked if k not in owed_ids]:
             self._parked.pop(wire_id, None)
 
