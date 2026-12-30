@@ -470,13 +470,10 @@ class RelayClient:
     def start(self) -> "RelayClient":
         """Open the state dir, replay what a previous run left, and poll.
 
-        Startable again after the loop has stopped by itself, which it does on
-        a displacement and on an unrecoverable auth rejection. It used not to
-        be: `_thread` was left pointing at a thread that had already exited, so
-        the documented way back — "coming back is the consumer's decision" —
-        raised `RuntimeError: this client is already started`, and only
-        `stop()` cleared it, which neither the README nor `PollerGuard` says
-        you have to call first.
+        Startable again once the previous poll thread has exited, including
+        after displacement or an unrecoverable auth rejection. If `stop()`
+        timed out, the previous thread is still alive: raise `RuntimeError`
+        rather than clearing its stop event or replacing its poll abort.
         """
         if self._thread is not None and self._thread.is_alive():
             raise RuntimeError("this client is already started")
@@ -547,17 +544,20 @@ class RelayClient:
 
         The default join is short on purpose: this is a daemon poll thread that
         leaves at its next check, and a consumer should not be parked for the
-        length of a long poll to learn that.
+        length of a long poll to learn that. A subsequent `start()` is allowed
+        only after that thread has actually exited.
         """
         self._stop.set()
         # Before the join, so the join has something to wait for that ends now
         # rather than at the long poll's window.
         self._poll_abort.fire()
-        thread, self._thread = self._thread, None
-        left = True
+        # Keep the reference even when the join times out. `start()` must
+        # refuse to reset the shared stop event and abort while this poller
+        # can still turn; a stop from inside the poller has not joined either.
+        thread = self._thread
         if thread is not None and thread is not threading.current_thread():
             thread.join(timeout)
-            left = not thread.is_alive()
+        left = thread is None or not thread.is_alive()
         # After the poll thread, so nothing is still being handed to it. A
         # download in flight is not waited out — `stop()` returning promptly
         # matters more, and a late fetch can only put a Task on a queue nobody
@@ -579,33 +579,26 @@ class RelayClient:
                 # precisely the thing the ordering exists to prevent. Left
                 # held, it goes stale by itself.
                 log.warning(
-                    "the poll thread had not stopped %ss after stop() — leaving "
-                    "the singleton guard held rather than releasing a bearer "
-                    "this client may still poll. A replacement waits out the "
-                    "%.0fs freshness window instead (J1).",
-                    timeout, self.guard.stale_after)
+                    "the poll thread is still alive after stop() — leaving the "
+                    "singleton guard held rather than releasing a bearer this "
+                    "client may still poll. A replacement waits out the %.0fs "
+                    "freshness window instead (J1).", self.guard.stale_after)
         self._update_status(STOPPED)
 
     def _run(self) -> None:
-        try:
-            while not self._stop.is_set():
-                try:
-                    delay = self.poll_once()
-                except Exception:  # noqa: BLE001 — D1: an unexpected error
-                    # costs a delay, never the bearer's only poller.
-                    # `poll_once` already catches broadly; this is the second
-                    # belt, for a bug in the backoff or the status write itself.
-                    log.exception("unexpected error in the poll loop")
-                    delay = self.backoff.after_error()
-                self._wait(delay)
-        finally:
-            # A displacement and an unrecoverable auth rejection both stop the
-            # loop from in here, and a `_thread` left pointing at a dead thread
-            # made `start()` raise "already started". Cleared by whoever is
-            # actually leaving, and only if `stop()` has not already replaced
-            # it with a newer one.
-            if self._thread is threading.current_thread():
-                self._thread = None
+        # Leave the thread reference for `start()` to inspect with is_alive().
+        # Clearing it from inside the poller would mark it stopped before it
+        # has actually exited.
+        while not self._stop.is_set():
+            try:
+                delay = self.poll_once()
+            except Exception:  # noqa: BLE001 — D1: an unexpected error
+                # costs a delay, never the bearer's only poller.
+                # `poll_once` already catches broadly; this is the second
+                # belt, for a bug in the backoff or the status write itself.
+                log.exception("unexpected error in the poll loop")
+                delay = self.backoff.after_error()
+            self._wait(delay)
 
     def _wait(self, delay: float) -> None:
         """Wait between two turns without letting the guard go stale (J1).
