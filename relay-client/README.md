@@ -260,9 +260,12 @@ A clean `stop()` releases the guard, so a restart takes it back at once rather
 than waiting out a freshness window — but only when its join actually joined. A
 `stop()` whose join times out leaves the guard held and says so: releasing a
 bearer this client may still be inside a poll for is the dual poller the
-ordering exists to prevent. `RelayClient(..., singleton=False)` turns
-the whole thing off for a consumer that has its own singleton mechanism; it logs
-a warning, because nothing else here prevents a second poller.
+ordering exists to prevent. Restarting that same `RelayClient` with `start()`
+raises `RuntimeError` while the old poll thread is alive, including after a
+`stop()` called from that thread. Once the thread exits, `start()` works again.
+`RelayClient(..., singleton=False)` turns the guard off for a consumer that has
+its own singleton mechanism; it logs a warning, because nothing else here
+prevents another client from polling the same bearer.
 
 ## Credentials
 
